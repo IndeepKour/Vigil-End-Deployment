@@ -1,197 +1,497 @@
-# Vigil DevOps Guide
+# Vigil Deployment Guide
 
-Full flow: laptop (Docker Compose) -> GitHub and GitLab -> GitLab CI/CD -> GitLab Container Registry -> AWS EC2 (Ansible, Docker, Nginx) -> Prometheus, Grafana, CloudWatch, S3. A Helm chart is included for the Kubernetes step.
+This guide covers the Docker, AWS and CI/CD setup used to deploy Vigil.
 
-## How the project maps to the system flow
+The deployment uses one Next.js application container. Nginx handles incoming HTTP traffic, while Prometheus and Grafana are used for monitoring. Ansible configures the EC2 server, and GitLab CI/CD handles application builds and deployments.
 
-| System flow | In this repository |
+## Deployment layout
+
+```text
+Developer
+   |
+   v
+Git repository
+   |
+   v
+GitLab CI/CD
+   |
+   +--> Build and checks
+   |
+   +--> Docker image
+   |
+   v
+GitLab Container Registry
+   |
+   v
+AWS EC2
+   |
+   +--> Nginx
+   |
+   +--> Vigil application
+   |
+   +--> Prometheus
+   |
+   +--> Grafana
+   |
+   +--> Node Exporter
+   |
+   +--> cAdvisor
+   |
+   +--> Blackbox Exporter
+
+Additional services:
+- Supabase Postgres for audit events
+- CloudWatch for server logs and metrics
+- S3 for backups
+```
+
+## Files used for deployment
+
+| File or directory | Purpose |
 |---|---|
-| Frontend and backend containers | One Next.js container (`app`). Pages and API routes ship together. |
-| Database | Supabase hosted Postgres (external). Schema in `supabase/schema.sql`. |
-| Docker network and volumes | `vigil_net` network, `prometheus_data` and `grafana_data` volumes |
-| GitLab pipeline | `.gitlab-ci.yml` with Build, Test, Docker Build, Push, Deploy |
-| Ansible | `ansible/site.yml` |
-| Nginx reverse proxy | `nginx/vigil.conf`, installed on the host by Ansible |
-| Monitoring | `monitoring/`, Prometheus, Grafana, node-exporter, cAdvisor, blackbox |
-| S3 | `scripts/backup.sh`, daily cron created by Ansible |
-| CloudWatch | CloudWatch agent configured by Ansible (`ansible/files/cloudwatch-agent.json`) |
-| Kubernetes and Helm | `helm/vigil` |
+| `Dockerfile` | Builds the Next.js application image |
+| `docker-compose.yml` | Runs the application and monitoring services |
+| `.gitlab-ci.yml` | Defines the CI/CD pipeline |
+| `nginx/vigil.conf` | Nginx reverse proxy configuration |
+| `ansible/site.yml` | Configures the EC2 server |
+| `ansible/files/cloudwatch-agent.json` | CloudWatch agent configuration |
+| `monitoring/` | Prometheus, Grafana and exporter configuration |
+| `scripts/backup.sh` | Sends monitoring backups to S3 |
+| `helm/vigil/` | Kubernetes Helm chart |
 
-## Repository layout
+## 1. Run the stack locally
 
-```
-Dockerfile
-docker-compose.yml
-.gitlab-ci.yml
-nginx/vigil.conf
-monitoring/
-  prometheus/prometheus.yml
-  prometheus/alerts.yml
-  blackbox/blackbox.yml
-  grafana/provisioning/
-  grafana/dashboards/vigil-overview.json
-ansible/
-  site.yml
-  ansible.cfg
-  inventory.local.ini
-  inventory.remote.ini
-  files/cloudwatch-agent.json
-scripts/backup.sh
-helm/vigil/
-```
+Install Docker and the Docker Compose plugin.
 
-## 1. Run locally with Docker Compose
+Create the environment file:
 
-```
+```bash
 cp .env.example .env
 ```
 
-Add `GRAFANA_ADMIN_PASSWORD=<password>` to `.env`, then:
+Add a Grafana admin password to `.env`:
 
+```env
+GRAFANA_ADMIN_PASSWORD=your-strong-password
 ```
+
+Add the application environment values required by the Compose configuration.
+
+Start the stack:
+
+```bash
 docker compose up -d --build
 ```
 
-App on `http://localhost:3000`, Grafana on `http://localhost:3001/grafana/`, Prometheus on `http://localhost:9090`.
+Check the containers:
 
-## 2. AWS resources
-
-1. S3: create a bucket, for example `vigil-backups-<name>-<random>`. Keep Block Public Access on.
-2. IAM role for EC2 (`vigil-ec2-role`): attach the managed policy `CloudWatchAgentServerPolicy`, plus this inline policy:
-
+```bash
+docker compose ps
 ```
+
+Useful local endpoints:
+
+| Service | Address |
+|---|---|
+| Vigil | `http://localhost:3000` |
+| Grafana | `http://localhost:3001/grafana/` |
+| Prometheus | `http://localhost:9090` |
+
+To view logs:
+
+```bash
+docker compose logs -f
+```
+
+Stop the stack:
+
+```bash
+docker compose down
+```
+
+The named Docker volumes keep Prometheus and Grafana data between container restarts. Do not use `docker compose down -v` unless you intend to remove those volumes.
+
+## 2. Prepare AWS
+
+The deployment uses an Ubuntu EC2 instance.
+
+### S3 bucket
+
+Create an S3 bucket for backups. Keep Block Public Access enabled.
+
+The backup script uses the `S3_BUCKET` environment variable to determine where files should be uploaded.
+
+### EC2 IAM role
+
+Attach an IAM role to the EC2 instance.
+
+The role needs:
+
+- `CloudWatchAgentServerPolicy`
+- Permission to upload backup objects to the selected S3 bucket
+- Permission to list the bucket if required by the backup workflow
+
+A limited S3 policy can look like this:
+
+```json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:ListBucket"],
-      "Resource": [
-        "arn:aws:s3:::BUCKET_NAME",
-        "arn:aws:s3:::BUCKET_NAME/*"
-      ]
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::BUCKET_NAME/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::BUCKET_NAME"
     }
   ]
 }
 ```
 
-3. Security group `vigil-sg`: inbound 22 (SSH) and 80 (HTTP) only. GitLab shared runners use changing IP addresses, so port 22 must accept connections from anywhere for CI deploys. Access is key-only.
-4. Launch EC2: Ubuntu Server (22.04 or 24.04), `t3.small`, 20 GB gp3, new key pair `vigil-key`, security group `vigil-sg`, Advanced details -> IAM instance profile `vigil-ec2-role`.
-5. Note the public IPv4 address.
+Replace `BUCKET_NAME` with the actual bucket name.
 
-## 3. Configure the server with Ansible
+### Security group
 
-```
+Configure inbound access for the services you need.
+
+| Port | Purpose |
+|---|---|
+| 22 | SSH administration and CI/CD deployment |
+| 80 | HTTP traffic through Nginx |
+
+Restrict SSH access to trusted sources wherever possible. Do not expose Prometheus or other internal monitoring ports directly to the public internet. Use an SSH tunnel or an appropriately secured access method.
+
+### Launch the instance
+
+Launch an Ubuntu EC2 instance and attach:
+
+- The security group
+- The IAM instance profile
+- Your SSH key pair
+- Suitable storage for the application and monitoring data
+
+Record the public IP address or DNS name.
+
+## 3. Configure EC2 with Ansible
+
+Install Ansible on the machine from which you will run the playbook.
+
+For an Ubuntu server, connect over SSH:
+
+```bash
 ssh -i vigil-key.pem ubuntu@EC2_PUBLIC_IP
-sudo apt update && sudo apt install -y ansible git
-git clone https://github.com/IndeepKour/Vigil.git
-cd Vigil/ansible
-ansible-playbook site.yml -e s3_bucket=BUCKET_NAME
 ```
 
-The playbook installs Docker and the compose plugin, Nginx, AWS CLI, the CloudWatch agent, creates a 2 GB swap file, copies the compose and monitoring files to `/opt/vigil`, installs the Nginx proxy config, and schedules the daily S3 backup.
+The repository contains the Ansible playbook and inventory files under `ansible/`.
 
-To run it from your own machine instead, edit `ansible/inventory.remote.ini` and run `ansible-playbook -i inventory.remote.ini site.yml -e s3_bucket=BUCKET_NAME`. Ansible needs Linux, macOS or WSL.
+To configure the EC2 instance, update `ansible/inventory.remote.ini` with the server's address and SSH key path.
 
-Re-run the playbook any time `monitoring/`, `nginx/` or `docker-compose.yml` changes.
+Then run:
 
-## 4. GitLab
+```bash
+cd ansible
 
-1. Create a blank project named `vigil` on GitLab (no README).
-2. Push the same code to both remotes:
-
+ansible-playbook \
+  -i inventory.remote.ini \
+  site.yml \
+  -e s3_bucket=BUCKET_NAME
 ```
-git remote add gitlab https://gitlab.com/<username>/vigil.git
-git push gitlab main
+
+Replace `BUCKET_NAME` with your S3 bucket.
+
+The playbook handles the server setup, including Docker, the Compose plugin, Nginx, AWS CLI and the CloudWatch agent. It also configures the application directory, monitoring files and scheduled backup task.
+
+Review `ansible/site.yml` before running it on a new server. The playbook is the source of truth for the exact tasks being applied.
+
+After changing the Ansible, Nginx, Compose or monitoring configuration, run the playbook again to apply the changes.
+
+## 4. Configure GitLab CI/CD
+
+The pipeline is defined in:
+
+```text
+.gitlab-ci.yml
 ```
 
-3. Settings -> Repository -> Deploy tokens: name `gitlab-deploy-token`, scope `read_registry`.
-4. Settings -> CI/CD -> Variables:
+It contains the following stages:
 
-| Key | Type | Value |
+1. **Build** — installs dependencies and builds the Next.js application.
+2. **Test** — runs linting and TypeScript checks.
+3. **Docker Build** — creates the application image.
+4. **Push** — sends the image to the GitLab Container Registry.
+5. **Deploy** — connects to EC2, updates the environment file, pulls the image and restarts the Compose stack.
+
+### GitLab project
+
+Create a GitLab project and push the repository to it.
+
+For example:
+
+```bash
+git remote add gitlab https://gitlab.com/USERNAME/vigil.git
+git push -u gitlab main
+```
+
+Use your actual GitLab namespace and repository name.
+
+### Registry access
+
+Create a GitLab deploy token with permission to read the container registry.
+
+The pipeline also uses GitLab's predefined registry variables for image publishing.
+
+Keep registry credentials in GitLab CI/CD variables. Do not add them to the repository.
+
+### CI/CD variables
+
+Add the following variables under:
+
+```text
+Settings -> CI/CD -> Variables
+```
+
+| Variable | Type | Purpose |
 |---|---|---|
-| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | Variable | Clerk publishable key |
-| `NEXT_PUBLIC_SITE_URL` | Variable | `http://EC2_PUBLIC_IP` |
-| `EC2_HOST` | Variable | EC2 public IP |
-| `EC2_USER` | Variable | `ubuntu` |
-| `SSH_PRIVATE_KEY` | File | contents of `vigil-key.pem`, ending with a newline |
-| `PROD_ENV` | File | runtime environment, below |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | Variable | Clerk publishable key used during the build |
+| `NEXT_PUBLIC_SITE_URL` | Variable | Public application URL |
+| `EC2_HOST` | Variable | EC2 public IP or hostname |
+| `EC2_USER` | Variable | SSH username, usually `ubuntu` |
+| `SSH_PRIVATE_KEY` | File | Private SSH key used by the deployment job |
+| `PROD_ENV` | File | Runtime environment file for the application |
 
-`PROD_ENV` contents:
+The `PROD_ENV` file should contain the environment variables required by the application and Compose stack.
 
-```
+Example structure:
+
+```env
 NEXT_PUBLIC_SITE_URL=http://EC2_PUBLIC_IP
-NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_...
-CLERK_SECRET_KEY=sk_test_...
+NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_REPLACE_ME
+CLERK_SECRET_KEY=sk_test_REPLACE_ME
+
 NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
 NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
 NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL=/dashboard
 NEXT_PUBLIC_CLERK_SIGN_UP_FALLBACK_REDIRECT_URL=/dashboard/security
-SUPABASE_URL=https://<ref>.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=...
-CLERK_WEBHOOK_SIGNING_SECRET=whsec_...
-GRAFANA_ADMIN_PASSWORD=<strong password>
+
+SUPABASE_URL=https://PROJECT_REF.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=REPLACE_ME
+CLERK_WEBHOOK_SIGNING_SECRET=REPLACE_ME
+
+GRAFANA_ADMIN_PASSWORD=REPLACE_WITH_A_STRONG_PASSWORD
 ```
 
-5. Pipeline runs on every push to `main`: Build -> Test (lint and type check) -> Docker Build -> Push -> Deploy. Deploy copies `.env` to the server, pulls the new image, restarts the stack and checks that `http://EC2_PUBLIC_IP/` answers.
+These are example values only. Use your own credentials in the GitLab file variable.
 
-GitLab.com may ask for identity verification before shared runners can be used on a new account.
+Mark sensitive variables as masked and protected where the pipeline configuration allows it. The SSH private key and production environment file must never be committed to Git.
 
-## 5. Verify
+### Deployment
 
-| Check | How |
-|---|---|
-| App | `http://EC2_PUBLIC_IP/` |
-| Grafana | `http://EC2_PUBLIC_IP/grafana/`, user `admin`, dashboard "Vigil Overview" |
-| Prometheus | `ssh -i vigil-key.pem -L 9090:127.0.0.1:9090 ubuntu@EC2_PUBLIC_IP`, then `http://localhost:9090`, Status -> Targets and Alerts |
-| Containers | `docker ps` on the server |
-| CloudWatch | Log group `/vigil/nginx`, metrics namespace `CWAgent` |
-| S3 backup | `sudo S3_BUCKET=BUCKET_NAME /opt/vigil/backup.sh`, then check the bucket |
+When a pipeline runs on `main`, it builds and pushes the image before starting the deployment job.
 
-For a fuller server dashboard in Grafana: Dashboards -> New -> Import -> ID `1860`.
+The deployment job:
 
-Alert rules (`monitoring/prometheus/alerts.yml`): target down, app down, app container missing, CPU above 80%, memory above 85%, disk above 85%.
+- Connects to EC2 using SSH.
+- Transfers the production environment file.
+- Updates the image reference.
+- Pulls the latest image.
+- Restarts the Compose services.
+- Checks the application endpoint.
 
-## 6. Kubernetes with Helm
+Check the GitLab job logs if a stage fails. Do not print environment file contents or private key values while troubleshooting.
 
-Run on a local cluster (minikube, kind or Docker Desktop) with an Nginx ingress controller.
+## 5. Verify the deployment
 
-Create `values-secrets.yaml` (do not commit it):
+After deployment, check the following.
 
+### Application
+
+Open:
+
+```text
+http://EC2_PUBLIC_IP/
 ```
+
+### Containers
+
+Connect to EC2 and run:
+
+```bash
+docker compose -f /opt/vigil/docker-compose.yml ps
+```
+
+Check application logs:
+
+```bash
+docker compose -f /opt/vigil/docker-compose.yml logs -f app
+```
+
+### Grafana
+
+Open:
+
+```text
+http://EC2_PUBLIC_IP/grafana/
+```
+
+Sign in using the configured Grafana admin credentials.
+
+The Vigil Overview dashboard is provisioned from the files under:
+
+```text
+monitoring/grafana/
+```
+
+### Prometheus
+
+Prometheus is bound to localhost on the server. Create an SSH tunnel:
+
+```bash
+ssh -i vigil-key.pem \
+  -L 9090:127.0.0.1:9090 \
+  ubuntu@EC2_PUBLIC_IP
+```
+
+Then open:
+
+```text
+http://localhost:9090
+```
+
+Check **Status -> Targets** and confirm the configured targets are healthy.
+
+### CloudWatch
+
+Check the CloudWatch log group:
+
+```text
+/vigil/nginx
+```
+
+The CloudWatch agent configuration is stored in:
+
+```text
+ansible/files/cloudwatch-agent.json
+```
+
+### S3 backup
+
+The backup script is:
+
+```text
+scripts/backup.sh
+```
+
+On the EC2 instance, run:
+
+```bash
+sudo S3_BUCKET=BUCKET_NAME /opt/vigil/backup.sh
+```
+
+Then check the S3 bucket for the uploaded backup files.
+
+The EC2 instance needs the correct IAM permissions and AWS CLI configuration for this command to work.
+
+## 6. Monitoring and alerts
+
+The monitoring configuration is stored under `monitoring/`.
+
+It includes:
+
+- Prometheus for metrics collection.
+- Grafana for dashboards.
+- Node Exporter for host metrics.
+- cAdvisor for container metrics.
+- Blackbox Exporter for endpoint checks.
+
+The Prometheus alert configuration includes checks for:
+
+- Targets becoming unavailable.
+- The application becoming unavailable.
+- The application container disappearing.
+- High CPU usage.
+- High memory usage.
+- High disk usage.
+
+The exact scrape targets and thresholds are defined in the monitoring configuration files.
+
+## 7. Kubernetes deployment with Helm
+
+The repository also includes a Helm chart under:
+
+```text
+helm/vigil/
+```
+
+It defines the Kubernetes Deployment, Service, Ingress, ConfigMap and Secret resources.
+
+The chart is intended for a cluster with an Nginx ingress controller and access to the application image in the GitLab Container Registry.
+
+Create a separate values file for your environment. Do not commit real credentials.
+
+Example:
+
+```yaml
 image:
-  repository: registry.gitlab.com/<username>/vigil
+  repository: registry.gitlab.com/USERNAME/vigil
   tag: latest
+
 ingress:
+  enabled: true
   host: vigil.local
+
 config:
   NEXT_PUBLIC_SITE_URL: http://vigil.local
+
 secrets:
-  NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_...
-  CLERK_SECRET_KEY: sk_test_...
-  SUPABASE_URL: https://<ref>.supabase.co
-  SUPABASE_SERVICE_ROLE_KEY: ...
-  CLERK_WEBHOOK_SIGNING_SECRET: whsec_...
+  NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: REPLACE_ME
+  CLERK_SECRET_KEY: REPLACE_ME
+  SUPABASE_URL: REPLACE_ME
+  SUPABASE_SERVICE_ROLE_KEY: REPLACE_ME
+  CLERK_WEBHOOK_SIGNING_SECRET: REPLACE_ME
 ```
 
-```
+Create a registry pull secret:
+
+```bash
 kubectl create secret docker-registry gitlab-registry \
   --docker-server=registry.gitlab.com \
-  --docker-username=<deploy-token-user> \
-  --docker-password=<deploy-token-password>
-helm upgrade --install vigil helm/vigil -f values-secrets.yaml \
-  --set 'imagePullSecrets[0].name=gitlab-registry'
-kubectl get pods,svc,ingress
+  --docker-username=DEPLOY_TOKEN_USERNAME \
+  --docker-password=DEPLOY_TOKEN_PASSWORD
 ```
 
-The chart creates a Deployment (2 replicas, readiness and liveness probes), a Service, an Ingress, a ConfigMap and a Secret.
+Install or update Vigil:
+
+```bash
+helm upgrade --install vigil helm/vigil \
+  -f values-secrets.yaml \
+  --set 'imagePullSecrets[0].name=gitlab-registry'
+```
+
+Check the resources:
+
+```bash
+kubectl get pods,services,ingress
+```
+
+The chart's replica count, resource requests, limits and health probes are configured in `helm/vigil/values.yaml`.
 
 ## Troubleshooting
 
-| Symptom | Fix |
+| Problem | What to check |
 |---|---|
-| Pipeline `build` fails on the Clerk key | Check `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` is set in GitLab variables |
-| Deploy cannot SSH | `SSH_PRIVATE_KEY` must be a File variable ending with a newline, port 22 open in the security group |
-| `docker compose` asks for `GRAFANA_ADMIN_PASSWORD` | Missing from `PROD_ENV` |
-| Grafana shows no data | Check Targets in Prometheus, all should be `UP` |
-| Clerk webhook | Needs a public HTTPS domain. Put a domain in front of the instance and run certbot for Nginx |
+| Build fails because of Clerk configuration | Check `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` in GitLab variables |
+| Deployment cannot connect to EC2 | Check `EC2_HOST`, `EC2_USER`, `SSH_PRIVATE_KEY` and security group rules |
+| Docker cannot pull the image | Check registry credentials and image permissions |
+| Compose reports a missing Grafana password | Check `GRAFANA_ADMIN_PASSWORD` in the production environment file |
+| Grafana has no metrics | Check Prometheus targets and exporter containers |
+| Prometheus target is down | Check the target address, container status and network configuration |
+| S3 backup fails | Check `S3_BUCKET`, the EC2 IAM role and AWS CLI access |
+| Clerk webhook does not work | Check the public endpoint, signing secret and webhook event configuration |
+
