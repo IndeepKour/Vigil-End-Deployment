@@ -1,0 +1,16 @@
+node_modules
+.next
+.git
+.gitignore
+.gitlab-ci.yml
+.env*
+!.env.example
+Dockerfile
+docker-compose.yml
+ansible
+helm
+monitoring
+nginx
+scripts
+*.md
+*.pem

@@ -1,0 +1,209 @@
+- name: Prepare the Vigil server
+  hosts: vigil
+  become: true
+  vars:
+    deploy_user: ubuntu
+    app_dir: /opt/vigil
+    repo_root: "{{ playbook_dir }}/.."
+    s3_bucket: ""
+    deb_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"
+    cw_config: /opt/aws/amazon-cloudwatch-agent/etc/vigil.json
+
+  tasks:
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - unzip
+          - nginx
+          - cron
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create apt keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Add Docker signing key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch={{ deb_arch }} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        filename: docker
+        state: present
+
+    - name: Install Docker engine and compose plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Start and enable Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Allow the deploy user to run Docker
+      ansible.builtin.user:
+        name: "{{ deploy_user }}"
+        groups: docker
+        append: true
+
+    - name: Check for swap file
+      ansible.builtin.stat:
+        path: /swapfile
+      register: swap_file
+
+    - name: Create and enable a 2 GB swap file
+      when: not swap_file.stat.exists
+      block:
+        - name: Allocate swap file
+          ansible.builtin.command: fallocate -l 2G /swapfile
+        - name: Restrict swap file permissions
+          ansible.builtin.file:
+            path: /swapfile
+            mode: "0600"
+        - name: Format swap file
+          ansible.builtin.command: mkswap /swapfile
+        - name: Enable swap file
+          ansible.builtin.command: swapon /swapfile
+        - name: Persist swap file in fstab
+          ansible.builtin.lineinfile:
+            path: /etc/fstab
+            line: /swapfile none swap sw 0 0
+
+    - name: Check for AWS CLI
+      ansible.builtin.stat:
+        path: /usr/local/bin/aws
+      register: aws_cli
+
+    - name: Install AWS CLI v2
+      when: not aws_cli.stat.exists
+      block:
+        - name: Download AWS CLI v2
+          ansible.builtin.get_url:
+            url: "https://awscli.amazonaws.com/awscli-exe-linux-{{ ansible_architecture }}.zip"
+            dest: /tmp/awscliv2.zip
+            mode: "0644"
+        - name: Unpack AWS CLI v2
+          ansible.builtin.unarchive:
+            src: /tmp/awscliv2.zip
+            dest: /tmp
+            remote_src: true
+        - name: Run AWS CLI installer
+          ansible.builtin.command: /tmp/aws/install
+
+    - name: Create application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0755"
+
+    - name: Copy compose file
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/docker-compose.yml"
+        dest: "{{ app_dir }}/docker-compose.yml"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+
+    - name: Copy monitoring configuration
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/monitoring/"
+        dest: "{{ app_dir }}/monitoring/"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+        directory_mode: "0755"
+
+    - name: Copy backup script
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/scripts/backup.sh"
+        dest: "{{ app_dir }}/backup.sh"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Remove default Nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+
+    - name: Install Nginx reverse proxy configuration
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/nginx/vigil.conf"
+        dest: /etc/nginx/conf.d/vigil.conf
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Validate Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Start and enable Nginx
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: Check for CloudWatch agent
+      ansible.builtin.stat:
+        path: /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent
+      register: cw_agent
+
+    - name: Install CloudWatch agent
+      when: not cw_agent.stat.exists
+      block:
+        - name: Download CloudWatch agent package
+          ansible.builtin.get_url:
+            url: "https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/{{ deb_arch }}/latest/amazon-cloudwatch-agent.deb"
+            dest: /tmp/amazon-cloudwatch-agent.deb
+            mode: "0644"
+        - name: Install CloudWatch agent package
+          ansible.builtin.apt:
+            deb: /tmp/amazon-cloudwatch-agent.deb
+
+    - name: Install CloudWatch agent configuration
+      ansible.builtin.copy:
+        src: cloudwatch-agent.json
+        dest: "{{ cw_config }}"
+        mode: "0644"
+      register: cw_config_result
+
+    - name: Apply CloudWatch agent configuration
+      ansible.builtin.command: >
+        /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+        -a fetch-config -m ec2 -c file:{{ cw_config }} -s
+      when: cw_config_result.changed
+
+    - name: Schedule daily backup to S3
+      ansible.builtin.cron:
+        name: vigil s3 backup
+        user: root
+        minute: "30"
+        hour: "2"
+        job: "S3_BUCKET={{ s3_bucket }} {{ app_dir }}/backup.sh >> /var/log/vigil-backup.log 2>&1"
+      when: s3_bucket | length > 0
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded

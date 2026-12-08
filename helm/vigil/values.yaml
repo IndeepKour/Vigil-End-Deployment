@@ -1,0 +1,40 @@
+replicaCount: 2
+
+image:
+  repository: registry.gitlab.com/your-group/vigil
+  tag: latest
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+service:
+  port: 80
+  targetPort: 3000
+
+ingress:
+  enabled: true
+  className: nginx
+  host: vigil.example.com
+  annotations: {}
+
+config:
+  NEXT_PUBLIC_SITE_URL: http://vigil.example.com
+  NEXT_PUBLIC_CLERK_SIGN_IN_URL: /sign-in
+  NEXT_PUBLIC_CLERK_SIGN_UP_URL: /sign-up
+  NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL: /dashboard
+  NEXT_PUBLIC_CLERK_SIGN_UP_FALLBACK_REDIRECT_URL: /dashboard/security
+
+secrets:
+  NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ""
+  CLERK_SECRET_KEY: ""
+  SUPABASE_URL: ""
+  SUPABASE_SERVICE_ROLE_KEY: ""
+  CLERK_WEBHOOK_SIGNING_SECRET: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
